@@ -313,6 +313,30 @@ function periodMoney(p, forProjection) {
   const savT = savIn - savOut;
   return { inc, exp, expT, debtItems, debtT, out: expT + debtT, sav, savIn, savOut, savT, net: inc.total - expT - debtT - savT };
 }
+// ---------- Saldo que pasa de quincena a quincena ----------
+// Lo que te quedó al cerrar una quincena se suma a la siguiente. Se empieza a contar
+// desde la primera quincena en la que tienes algún dato.
+function firstMoneyPeriod() {
+  const ds = [];
+  const fromWorked = (wp) => pStart(pNext(pNext(wp))); // el pago por horas cuenta dos quincenas después
+  for (const d of Object.keys(S.work)) ds.push(fromWorked(periodOf(d)));
+  for (const k of [...Object.keys(S.received), ...Object.keys(S.receivedUsd)]) {
+    if (k.startsWith('sal-')) ds.push(pStart(pNext(pFromKey(k.slice(4)))));
+    else ds.push(fromWorked(pFromKey(k)));
+  }
+  for (const x of [...S.expenses, ...(S.incomes || []), ...(S.savings || [])]) ds.push(x.date);
+  for (const d of S.debts) for (const q of d.paid || []) ds.push(q.due);
+  if (isSalaryMode() && S.settings.salaryStart) ds.push(pStart(pNext(periodOf(S.settings.salaryStart))));
+  const ok = ds.filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort();
+  return ok.length ? periodOf(ok[0]) : periodOf(todayIso());
+}
+// Lo que llega a la quincena p desde las anteriores (puede ser negativo si alguna quedó en rojo).
+function carryFor(p, forProjection) {
+  let q = firstMoneyPeriod(), bal = 0, n = 0;
+  while (pCmp(q, p) < 0 && n++ < 1000) { bal += periodMoney(q, forProjection).net; q = pNext(q); }
+  return Math.round(bal);
+}
+
 // Total del fondo de ahorro (todo lo guardado menos todo lo sacado).
 const savingsTotal = (exceptId) => sum((S.savings || []).filter((x) => x.id !== exceptId), (x) => (x.type === 'out' ? -1 : 1) * num(x.amount));
 
@@ -692,6 +716,8 @@ function viewDinero() {
   const p = ui.period;
   const m = periodMoney(p, false);
   const inc = m.inc;
+  const carry = carryFor(p, false);
+  const left = m.net + carry; // lo que te queda contando lo que pasó de la quincena anterior
   const incLines = inc.parts.map((x) => `<div class="flow-sub"><span>${x.label}</span><b class="num">${money(x.amount)}</b></div>
       <div class="flow-note">${x.note} <span class="tag">${x.tag}</span></div>`).join('')
     + (inc.extraT ? `<div class="flow-sub"><span>Ingresos extra</span><b class="num">${money(inc.extraT)}</b></div>
@@ -701,10 +727,10 @@ function viewDinero() {
       <div class="money-input"><input type="number" inputmode="numeric" min="0" step="1" placeholder="Si lo escribes, se usa en vez del cálculo" data-change="received" data-key="${x.key}" value="${S.received[x.key] != null ? esc(S.received[x.key]) : ''}"></div>
     </label>`).join('');
   const savBar = Math.max(0, m.savT);
-  const total = Math.max(inc.total, m.out + savBar, 1);
-  const outPct = Math.min(100, (m.out / total) * 100);
+  const total = Math.max(inc.total + Math.max(0, carry), m.out + savBar + Math.max(0, -carry), 1);
+  const outPct = Math.min(100, ((m.out + Math.max(0, -carry)) / total) * 100);
   const savPct = Math.min(100 - outPct, (savBar / total) * 100);
-  const netPct = Math.max(0, (m.net / total) * 100);
+  const netPct = Math.max(0, (left / total) * 100);
 
   // Fondo de ahorro
   const savTotal = savingsTotal();
@@ -754,16 +780,19 @@ function viewDinero() {
   // Proyección de las próximas quincenas, como en tu Excel
   const cur = periodOf(todayIso());
   let pp = cur;
+  let run = carryFor(cur, true);
   const projRows = [];
   for (let i = 0; i < 8; i++) {
     const mm = periodMoney(pp, true);
+    const came = run;
+    run += mm.net;
     const est = mm.inc.estimated;
     const pays = [...new Set(mm.inc.parts.filter((x) => x.amount > 0).map((x) => fmtShort(x.payOn)))].join(' y ');
     projRows.push(`<tr class="${i === 0 ? 'current' : ''}">
       <td>${pLabel(pp)}${pays ? `<br><span class="est">pago ${pays}</span>` : ''}</td>
       <td class="in">${money(mm.inc.total)}${est ? '<br><span class="est">estimado</span>' : ''}</td>
       <td class="out">${mm.out + mm.savT ? '−' + money(mm.out + mm.savT) : '—'}${mm.savT ? `<br><span class="est">ahorro ${money(mm.savT)}</span>` : ''}</td>
-      <td><b>${money(mm.net)}</b></td></tr>`);
+      <td><b class="${run < 0 ? 'out' : ''}">${money(run)}</b>${came ? `<br><span class="est">${came < 0 ? '−' : '+'}${money(Math.abs(came))} de antes</span>` : ''}</td></tr>`);
     pp = pNext(pp);
   }
 
@@ -773,6 +802,8 @@ function viewDinero() {
   <section class="card" aria-label="Resumen de la quincena">
     ${pnav(pLabel(p) + ' ' + p.y, 'Quincena', 'pPrev', 'pNext', pkey(p) === pkey(periodOf(todayIso())) ? null : { act: 'goNowP', label: 'Quincena actual' })}
     <div class="flow">
+      ${carry ? `<div class="flow-row"><span>Viene de la quincena anterior</span><b class="${carry < 0 ? 'out' : 'in'}">${carry < 0 ? '−' : '+'}${money(Math.abs(carry))}</b></div>
+      <div class="flow-note">${carry < 0 ? 'La quincena anterior quedó en rojo y se descuenta aquí' : 'Lo que te sobró se suma a esta quincena'}</div>` : ''}
       <div class="flow-row"><span>Entra</span><b class="in">+${money(inc.total)}</b></div>
       ${incLines || '<div class="flow-note">Sin ingresos en esta quincena</div>'}
       <div class="flow-row"><span>Sale</span><b class="out">−${money(m.out)}</b></div>
@@ -780,7 +811,8 @@ function viewDinero() {
       ${m.sav.length ? `<div class="flow-row"><span>Ahorro</span><b class="save">${m.savT >= 0 ? '−' : '+'}${money(Math.abs(m.savT))}</b></div>
       <div class="flow-note">${[m.savIn ? `Guardaste ${money(m.savIn)}` : '', m.savOut ? `Sacaste ${money(m.savOut)}` : ''].filter(Boolean).join(' · ')}</div>` : ''}
       <div class="bar" aria-hidden="true"><i style="width:${outPct}%;background:var(--out)"></i><i style="width:${savPct}%;background:var(--save)"></i><i style="width:${netPct}%;background:var(--in)"></i></div>
-      <div class="flow-row flow-net"><span>Te queda</span><b class="${m.net < 0 ? 'out' : ''}">${money(m.net)}</b></div>
+      <div class="flow-row flow-net"><span>Te queda</span><b class="${left < 0 ? 'out' : ''}">${money(left)}</b></div>
+      ${carry ? `<div class="flow-note">Solo de esta quincena: ${money(m.net)}</div>` : ''}
     </div>
     ${recFields}
   </section>
@@ -816,7 +848,7 @@ function viewDinero() {
     <div class="sec-head"><h2>Próximas quincenas</h2></div>
     <p class="muted small">${isSalaryMode() ? 'Incluye tu sueldo fijo, el último pago por horas y los ingresos extra que ya anotaste.' : `Si aún no registras las horas, se estima con ${fmtH(S.settings.typicalHours)} por quincena (lo cambias en Ajustes).`}</p>
     <div class="table-box"><table>
-      <thead><tr><th>Quincena</th><th>Entra</th><th>Sale</th><th>Neto</th></tr></thead>
+      <thead><tr><th>Quincena</th><th>Entra</th><th>Sale</th><th>Te queda</th></tr></thead>
       <tbody>${projRows.join('')}</tbody>
     </table></div>
   </section>`;
@@ -1880,7 +1912,7 @@ const SUBMIT = {
       // Solo se puede guardar lo que queda libre en esa quincena (sin contar este mismo movimiento si lo estás editando).
       const p = periodOf(x.date);
       const old = id && (S.savings || []).find((e) => e.id === id);
-      let free = periodMoney(p, false).net;
+      let free = periodMoney(p, false).net + carryFor(p, false);
       if (old && inRange(old.date, p)) free += (old.type === 'out' ? -1 : 1) * num(old.amount);
       if (x.amount > free) return toast(free > 0 ? `En la quincena del ${pLabel(p)} solo te quedan ${money(free)}` : `En la quincena del ${pLabel(p)} no te queda plata para ahorrar`);
     }
